@@ -51,7 +51,15 @@
   #modal .box { background:var(--card); color:var(--fg); border-radius:12px; padding:16px; max-width:420px; width:100%; }
   #modal .box p { margin:0 0 14px; }
   #modal .btns { display:flex; flex-direction:column; gap:8px; }
-  #homeBtn { position:absolute; left:10px; top:66px; z-index:900; display:none; }
+  #homeBtn, #setHomeBtn { position:absolute; left:10px; top:66px; z-index:900; display:none; }
+  #setHomeBtn { font-weight:600; }
+  #homePanel { display:none; border-top:1px solid var(--line); padding:10px 16px calc(10px + env(safe-area-inset-bottom)); background:var(--card); }
+  #homePanel .t { font-weight:600; }
+  #homePanel .h { color:var(--muted); font-size:13px; margin:2px 0 8px; }
+  #homePanel .h.err { color:var(--danger); }
+  #homePanel label { display:block; font-size:13px; color:var(--muted); margin-bottom:8px; }
+  #homePanel input { display:block; width:100%; margin-top:3px; font:inherit; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  #homePanel .btns { display:flex; gap:8px; flex-wrap:wrap; }
   .flag { font-size:26px; line-height:26px; text-align:center; filter:drop-shadow(0 1px 1px rgba(0,0,0,.6)); }
   #toast { position:absolute; left:50%; bottom:90px; transform:translateX(-50%); background:#323232; color:#fff; padding:8px 14px; border-radius:20px; font-size:14px; z-index:2500; display:none; max-width:90%; text-align:center; }
 </style>
@@ -62,6 +70,7 @@
   <div id="seasons"></div>
   <div id="map"></div>
   <button class="btn" id="homeBtn" type="button">🚩 Mano ūkis</button>
+  <button class="btn primary" id="setHomeBtn" type="button">📍 Nustatyti ūkio koordinates</button>
   <div id="nocoords"></div>
   <div id="draw">
     <div class="t" id="drawTitle"></div>
@@ -71,6 +80,15 @@
       <button class="btn" id="bClear">Išvalyti</button>
       <button class="btn primary" id="bDone">Išsaugoti</button>
       <button class="btn" id="bCancel">Atsisakyti</button>
+    </div>
+  </div>
+  <div id="homePanel">
+    <div class="t" id="homeTitle">Ūkio vieta</div>
+    <div class="h" id="homeHint"></div>
+    <label>Ūkio pavadinimas (rodomas orų žinutėse)<input id="homeName" maxlength="60" placeholder="pvz. Gurskai"></label>
+    <div class="btns">
+      <button class="btn primary" id="bHomeSave">Išsaugoti</button>
+      <button class="btn" id="bHomeCancel">Atsisakyti</button>
     </div>
   </div>
   <div id="modal"><div class="box"><p id="modalText"></p><div class="btns" id="modalBtns"></div></div></div>
@@ -85,6 +103,7 @@
 // n8n adresai (workflow „Map: Data API“ ir „Map: Save Polygon“, Production URL):
 const API_URL  = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-data';
 const SAVE_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-save';
+const HOME_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-home';   // workflow „Map: Save Home“
 const DEFAULT_CENTER = [55.17, 23.9], DEFAULT_ZOOM = 7;   // Lietuva, kai nėra nė vieno lauko
 
 // ===== Geometrijos pagalbinės funkcijos (be išorinių bibliotekų) =====
@@ -174,7 +193,8 @@ function renderSeasons(data) {
     for (const y of list) { const b = btn(y + ' m.', y === data.season ? 'on' : '', () => switchSeason(y)); box.appendChild(b); }
     box.style.display = 'flex';
   }
-  $('homeBtn').style.top = (Math.ceil((box.style.display === 'flex' ? box : document.querySelector('header')).getBoundingClientRect().bottom) + 10) + 'px';
+  const topPx = (Math.ceil((box.style.display === 'flex' ? box : document.querySelector('header')).getBoundingClientRect().bottom) + 10) + 'px';
+  $('homeBtn').style.top = topPx; $('setHomeBtn').style.top = topPx;
 }
 
 let toastTimer = null;
@@ -200,18 +220,93 @@ L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat }, null, { position: '
 const fieldsLayer = L.featureGroup().addTo(map);
 let DATA = null, canEdit = false, TOKEN = '';
 const HOME_ZOOM = 14;          // ūkio vietos (iš profilio) mastelis
-let HOME = null, homeMarker = null;
+let HOME = null, homeMarker = null, CAN_HOME = false, FARM_NAME = '';
+const flagIcon = (cls) => L.divIcon({ className: 'flag' + (cls ? ' ' + cls : ''), html: '🚩', iconSize: [28, 28], iconAnchor: [6, 26] });
+function homePopup() {
+  const box = el('div', 'popup');
+  box.appendChild(el('h2', '', '🚩 ' + (FARM_NAME || 'Ūkio vieta')));
+  box.appendChild(el('div', 'k', 'Pagal šią vietą rodomi orai ir purškimo langai.'));
+  const bs = el('div', 'btns');
+  bs.appendChild(btn('Keisti koordinates', 'primary', () => startHome(true)));
+  bs.appendChild(btn('Pašalinti koordinates', 'danger', () => clearHome()));
+  box.appendChild(bs);
+  return box;
+}
 function setHome(h) {
-  const ok = h && Number.isFinite(Number(h.lat)) && Number.isFinite(Number(h.lon));
+  const ok = h && Number.isFinite(Number(h.lat)) && Number.isFinite(Number(h.lon)) && h.lat !== null && h.lon !== null;
   HOME = ok ? [Number(h.lat), Number(h.lon)] : null;
   if (homeMarker) { map.removeLayer(homeMarker); homeMarker = null; }
-  if (HOME) {
-    homeMarker = L.marker(HOME, { interactive: false, keyboard: false, icon: L.divIcon({ className: 'flag', html: '🚩', iconSize: [28, 28], iconAnchor: [6, 26] }) });
+  if (HOME && !H.active) {
+    homeMarker = L.marker(HOME, { interactive: CAN_HOME, keyboard: false, icon: flagIcon() });
+    if (CAN_HOME) homeMarker.bindPopup(homePopup);
     homeMarker.addTo(map);
   }
-  $('homeBtn').style.display = HOME ? 'block' : 'none';
+  $('homeBtn').style.display = HOME && !H.active ? 'block' : 'none';
+  $('setHomeBtn').style.display = !HOME && CAN_HOME && !H.active ? 'block' : 'none';
 }
 $('homeBtn').addEventListener('click', () => { if (HOME) map.setView(HOME, HOME_ZOOM); });
+$('setHomeBtn').addEventListener('click', () => startHome(false));
+
+// ===================== ŪKIO VIETA (🚩) =====================
+const H = { active: false, marker: null };
+function homeHint(text, err) { const h = $('homeHint'); h.textContent = text; h.classList.toggle('err', !!err); }
+function placeHomeMarker(latlng) {
+  if (H.marker) H.marker.setLatLng(latlng);
+  else {
+    H.marker = L.marker(latlng, { draggable: true, icon: flagIcon() }).addTo(map);
+    H.marker.on('dragend', () => homeHint('Vieta pažymėta. Galite patikslinti – nutempkite 🚩.'));
+  }
+  $('bHomeSave').disabled = false;
+  homeHint('Vieta pažymėta. Galite patikslinti – nutempkite 🚩 arba spustelėkite kitur.');
+}
+function startHome(edit) {
+  if (D.active) cancelDraw();
+  map.closePopup();
+  H.active = true;
+  $('homeTitle').textContent = edit ? 'Ūkio vietos keitimas' : 'Ūkio vieta';
+  $('homeName').value = FARM_NAME || '';
+  $('bHomeSave').disabled = true;
+  if (homeMarker) { map.removeLayer(homeMarker); homeMarker = null; }
+  $('homeBtn').style.display = 'none'; $('setHomeBtn').style.display = 'none';
+  if (edit && HOME) { placeHomeMarker(L.latLng(HOME[0], HOME[1])); map.setView(HOME, Math.max(map.getZoom(), HOME_ZOOM)); homeHint('Nutempkite 🚩 arba spustelėkite naują vietą.'); }
+  else homeHint(map.getZoom() < 12 ? 'Priartinkite žemėlapį ir spustelėkite ties ūkio sodyba.' : 'Spustelėkite žemėlapyje ties ūkio sodyba.');
+  $('homePanel').style.display = 'block'; map.invalidateSize();
+}
+function endHome() {
+  if (H.marker) { map.removeLayer(H.marker); H.marker = null; }
+  H.active = false; $('homePanel').style.display = 'none'; map.invalidateSize();
+  setHome(HOME ? { lat: HOME[0], lon: HOME[1] } : null);
+}
+async function postHome(body) {
+  const res = await fetch(HOME_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+async function saveHome() {
+  if (!H.marker) return;
+  const p = H.marker.getLatLng();
+  if (p.lat < LT.minLat || p.lat > LT.maxLat || p.lng < LT.minLon || p.lng > LT.maxLon) return homeHint('Vieta turi būti Lietuvoje.', true);
+  $('bHomeSave').disabled = true;
+  try {
+    const r = await postHome({ token: TOKEN, action: 'set_home', lat: p.lat, lon: p.lng, name: $('homeName').value });
+    if (r.status === 'home_saved') {
+      FARM_NAME = r.name || FARM_NAME; HOME = [Number(r.lat), Number(r.lon)];
+      endHome(); toast('Ūkio vieta išsaugota. Orai bus rodomi pagal ją.');
+    } else { homeHint(describe(r), true); $('bHomeSave').disabled = false; }
+  } catch (e) { homeHint('Nepavyko išsaugoti. Patikrinkite ryšį ir bandykite dar kartą.', true); $('bHomeSave').disabled = false; }
+}
+async function clearHome() {
+  map.closePopup();
+  const ok = await ask('Pašalinti ūkio koordinates? Kol vietos nenustatysite iš naujo, orų prognozės ir perspėjimai nebus siunčiami.', [{ label: 'Taip, pašalinti', cls: 'danger', value: true }, { label: 'Ne', value: false }]);
+  if (!ok) return;
+  try {
+    const r = await postHome({ token: TOKEN, action: 'clear_home' });
+    if (r.status === 'home_cleared') { HOME = null; setHome(null); toast('Ūkio koordinatės pašalintos'); }
+    else toast(describe(r));
+  } catch (e) { toast('Nepavyko pašalinti. Bandykite dar kartą.'); }
+}
+$('bHomeSave').addEventListener('click', () => saveHome());
+$('bHomeCancel').addEventListener('click', () => endHome());
 
 function popupFor(f, kind) {
   const box = el('div', 'popup');
@@ -300,7 +395,7 @@ function render(data, fit) {
     box.appendChild(ul);
   } else box.style.display = 'none';
   map.invalidateSize();
-  if (!fields.length) showMessage(`${data.season} m. sezone aktyvių laukų nėra.`);
+  if (!fields.length) { if (CAN_HOME) toast(`${data.season} m. sezone aktyvių laukų nėra.`); else showMessage(`${data.season} m. sezone aktyvių laukų nėra.`); }
 }
 
 // ===================== BRAIŽYMAS =====================
@@ -332,6 +427,7 @@ function addVertex(latlng) {
 }
 function startDraw(f, edit) {
   if (D.active) cancelDraw();
+  if (H.active) endHome();
   map.closePopup();
   D.active = true; D.field = f;
   const g = polyOf(f);
@@ -348,7 +444,10 @@ function endDraw() {
   D.active = false; D.field = null; $('draw').style.display = 'none'; map.invalidateSize();
 }
 function cancelDraw() { endDraw(); }
-map.on('click', (e) => { if (D.active && e && e.latlng) { addVertex(e.latlng); refreshShape(); } });
+map.on('click', (e) => {
+  if (H.active && e && e.latlng) { placeHomeMarker(e.latlng); return; }
+  if (D.active && e && e.latlng) { addVertex(e.latlng); refreshShape(); }
+});
 $('bUndo').addEventListener('click', () => { const m = D.markers.pop(); if (m) fieldsLayer.removeLayer(m); refreshShape(); });
 $('bClear').addEventListener('click', () => { D.markers.forEach(m => fieldsLayer.removeLayer(m)); D.markers = []; refreshShape(); });
 $('bCancel').addEventListener('click', cancelDraw);
@@ -397,6 +496,7 @@ async function deleteContour(f) {
 // ===================== DUOMENYS =====================
 async function switchSeason(y) {
   if (D.active) cancelDraw();
+  if (H.active) endHome();
   try { await loadData(null, y); } catch (e) { toast('Nepavyko įkelti sezono. Bandykite dar kartą.'); }
 }
 async function loadData(focusId, season) {
@@ -407,6 +507,8 @@ async function loadData(focusId, season) {
   const data = await res.json();
   if (!data.valid) { $('meta').textContent = ''; showMessage('Nuoroda nebegalioja. Paprašykite asistento naujo žemėlapio.'); return false; }
   canEdit = data.can_edit === true;
+  CAN_HOME = data.can_edit_home === true;
+  FARM_NAME = data.farm_name || '';
   SEASON = data.season;
   renderSeasons(data);
   setHome(data.home);
