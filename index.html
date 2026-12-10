@@ -46,7 +46,10 @@
   #draw .h { color:var(--muted); font-size:13px; margin:2px 0 8px; min-height:18px; }
   #draw .h.err { color:var(--danger); }
   #draw .btns { display:flex; gap:8px; flex-wrap:wrap; }
-  .vtx { width:18px; height:18px; border-radius:50%; background:#fff; border:3px solid #e65100; box-shadow:0 0 0 1px rgba(0,0,0,.35); }
+  .vtx-hit { display:flex; align-items:center; justify-content:center; background:transparent; }   /* didesnė paspaudimo zona pirštui */
+  .vtx-hit .vtx { width:18px; height:18px; border-radius:50%; background:#fff; border:3px solid #e65100; box-shadow:0 0 0 1px rgba(0,0,0,.35); box-sizing:border-box; }
+  .vtx-hit.sel .vtx { width:24px; height:24px; background:#e65100; border-color:#fff; box-shadow:0 0 0 2px #e65100; }
+  .vtx-hit .mid { width:13px; height:13px; border-radius:50%; background:rgba(255,255,255,.8); border:2px solid #e65100; box-sizing:border-box; opacity:.9; }
   #modal { position:absolute; inset:0; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,.45); z-index:2000; padding:20px; }
   #modal .box { background:var(--card); color:var(--fg); border-radius:12px; padding:16px; max-width:420px; width:100%; }
   #modal .box p { margin:0 0 14px; }
@@ -76,7 +79,8 @@
     <div class="t" id="drawTitle"></div>
     <div class="h" id="drawHint"></div>
     <div class="btns">
-      <button class="btn" id="bUndo">↶ Atšaukti tašką</button>
+      <button class="btn" id="bUndo">↶ Atšaukti</button>
+      <button class="btn danger" id="bDel" style="display:none">🗑 Pašalinti tašką</button>
       <button class="btn" id="bClear">Išvalyti</button>
       <button class="btn primary" id="bDone">Išsaugoti</button>
       <button class="btn" id="bCancel">Atsisakyti</button>
@@ -399,37 +403,94 @@ function render(data, fit) {
 }
 
 // ===================== BRAIŽYMAS =====================
-const D = { field: null, pts: [], markers: [], shape: null, active: false };
+// v5: paspaudus žemėlapį taškas įterpiamas į ARTIMIAUSIĄ kraštinę (ne į galą); kraštinių viduryje – pusiaukelės taškai ◦
+// (patempus arba paspaudus atsiranda naujas taškas); paspaudus tašką – „🗑 Pašalinti tašką“; „↶ Atšaukti“ atšaukia paskutinį veiksmą.
+const MID_MIN_ZOOM = 15;       // NUSTATYMAS: nuo kokio priartinimo rodomi pusiaukelės taškai ◦ (mažesnis skaičius – rodomi iš toliau; 19 – beveik niekada)
+const D = { field: null, markers: [], mids: [], shape: null, active: false, sel: null, hist: [] };
+const vtxIcon = (cls) => L.divIcon({ className: 'vtx-hit', html: `<span class="${cls}"></span>`, iconSize: [34, 34], iconAnchor: [17, 17] });
 function drawLatLngs() { return D.markers.map(m => m.getLatLng()); }
 function toGeoJson() { const c = drawLatLngs().map(p => [p.lng, p.lat]); return { type: 'Polygon', coordinates: [c] }; }
-function refreshShape() {
+function snapshot() { D.hist.push(drawLatLngs().map(p => [p.lat, p.lng])); if (D.hist.length > 200) D.hist.shift(); }
+function select(m) {
+  if (D.sel && D.sel.getElement()) D.sel.getElement().classList.remove('sel');
+  D.sel = m || null;
+  if (D.sel && D.sel.getElement()) D.sel.getElement().classList.add('sel');
+  $('bDel').style.display = D.sel ? '' : 'none';
+}
+function clearMids() { D.mids.forEach(m => fieldsLayer.removeLayer(m)); D.mids = []; }
+function clearMarkers() { select(null); D.markers.forEach(m => fieldsLayer.removeLayer(m)); D.markers = []; }
+function addVertex(latlng, idx) {
+  const m = L.marker(latlng, { draggable: true, icon: vtxIcon('vtx'), zIndexOffset: 1000 });
+  m.on('dragstart', () => { snapshot(); select(null); clearMids(); });
+  m.on('drag', () => drawShape());
+  m.on('dragend', () => refreshShape());
+  m.on('click', (e) => { L.DomEvent.stop(e); select(D.sel === m ? null : m); refreshShape(); });
+  m.addTo(fieldsLayer);
+  if (idx === undefined || idx >= D.markers.length) D.markers.push(m); else D.markers.splice(idx, 0, m);
+  return m;
+}
+// į kurią vietą sąraše įterpti naują tašką: artimiausia kraštinė (taip pat ir uždaromoji paskutinis → pirmas)
+function insertIndex(latlng) {
+  const n = D.markers.length;
+  if (n < 3) return n;
+  const P = map.latLngToLayerPoint(latlng), pts = D.markers.map(m => map.latLngToLayerPoint(m.getLatLng()));
+  let best = n, bd = Infinity, badd = Infinity;
+  for (let i = 0; i < n; i++) {
+    const A = pts[i], B = pts[(i + 1) % n];
+    const d = L.LineUtil.pointToSegmentDistance(P, A, B);
+    const add = P.distanceTo(A) + P.distanceTo(B) - A.distanceTo(B);   // kiek pailgėtų kontūras – lemia, kai atstumai vienodi (prie kampo)
+    if (d < bd - 0.5 || (Math.abs(d - bd) <= 0.5 && add < badd)) { bd = d; badd = add; best = i + 1; }
+  }
+  return best;
+}
+// kontūro piešimas (be pusiaukelės taškų – naudojama ir tempiant); extra = { at, p } – tempiamas pusiaukelės taškas
+function drawShape(extra) {
   const ll = drawLatLngs().map(p => [p.lat, p.lng]);
+  if (extra) ll.splice(extra.at, 0, [extra.p.lat, extra.p.lng]);
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
   if (ll.length >= 3) D.shape = L.polygon(ll, { color: '#e65100', weight: 2, fillColor: '#ffb74d', fillOpacity: 0.3, interactive: false });
   else if (ll.length === 2) D.shape = L.polyline(ll, { color: '#e65100', weight: 2, interactive: false });
   if (D.shape) D.shape.addTo(fieldsLayer);
+}
+function refreshMids() {
+  clearMids();
+  const n = D.markers.length;
+  if (!D.active || n < 2 || map.getZoom() < MID_MIN_ZOOM) return;
+  const edges = n >= 3 ? n : 1;
+  for (let i = 0; i < edges; i++) {
+    const a = D.markers[i].getLatLng(), b = D.markers[(i + 1) % n].getLatLng(), at = i + 1;
+    const mm = L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], { draggable: true, icon: vtxIcon('mid'), zIndexOffset: 500 });
+    mm.on('dragstart', () => { snapshot(); select(null); D.mids.filter(x => x !== mm).forEach(x => fieldsLayer.removeLayer(x)); });
+    mm.on('drag', () => drawShape({ at, p: mm.getLatLng() }));
+    mm.on('dragend', () => { const p = mm.getLatLng(); addVertex(p, at); setTimeout(refreshShape, 0); });
+    mm.on('click', (e) => { L.DomEvent.stop(e); snapshot(); select(null); addVertex(mm.getLatLng(), at); refreshShape(); });
+    mm.addTo(fieldsLayer); D.mids.push(mm);
+  }
+}
+function refreshShape() {
+  drawShape();
+  refreshMids();
+  const ll = drawLatLngs();
   const hint = $('drawHint'); hint.classList.remove('err');
-  if (ll.length < 3) { hint.textContent = ll.length ? `Pridėkite dar bent ${3 - ll.length} tašk.` : 'Spauskite žemėlapyje ties lauko kampais. Taškus galima tempti.'; $('bDone').disabled = true; }
-  else {
+  const midTip = ll.length >= 2 ? (map.getZoom() >= MID_MIN_ZOOM ? ' · ◦ tempkite – atsiras naujas taškas' : ' · priartinkite, kad matytumėte ◦ taškus') : '';
+  if (D.sel) { hint.textContent = 'Taškas pažymėtas: tempkite jį arba spauskite „🗑 Pašalinti tašką“.'; $('bDone').disabled = ll.length < 3; }
+  else if (ll.length < 3) { hint.textContent = ll.length ? `Pridėkite dar bent ${3 - ll.length} tašk.${midTip}` : 'Spauskite žemėlapyje ties lauko kampais. Taškus galima tempti.'; $('bDone').disabled = true; }
+  if (ll.length >= 3) {
     const g = analyzePolygon(toGeoJson());
     if (g.ok) {
-      hint.textContent = `Plotas ≈ ${fmtHa(g.area_ha)} · taškų: ${g.vertices}`; $('bDone').disabled = false;
+      if (!D.sel) hint.textContent = `Plotas ≈ ${fmtHa(g.area_ha)} · taškų: ${g.vertices}${midTip}`;
+      $('bDone').disabled = false;
       if (D.shape) D.shape.bindTooltip(el('span', '', '≈ ' + fmtHa(g.area_ha)), { permanent: true, direction: 'center', className: 'field-label' });   // plotas ant paties kontūro
     }
     else { hint.textContent = g.message; hint.classList.add('err'); $('bDone').disabled = true; }
   }
-  $('bUndo').disabled = !ll.length; $('bClear').disabled = !ll.length;
-}
-function addVertex(latlng) {
-  const m = L.marker(latlng, { draggable: true, icon: L.divIcon({ className: 'vtx', iconSize: [18, 18] }) });
-  m.on('drag', refreshShape); m.on('dragend', refreshShape);
-  m.addTo(fieldsLayer); D.markers.push(m);
+  $('bUndo').disabled = !D.hist.length; $('bClear').disabled = !ll.length;
 }
 function startDraw(f, edit) {
   if (D.active) cancelDraw();
   if (H.active) endHome();
   map.closePopup();
-  D.active = true; D.field = f;
+  D.active = true; D.field = f; D.hist = [];
   const g = polyOf(f);
   if (edit && g) { const ring = g.coordinates[0].slice(0, -1); ring.forEach(p => addVertex([p[1], p[0]])); }
   else if (hasXY(f)) map.setView([Number(f.lat), Number(f.lon)], Math.max(map.getZoom(), 16));
@@ -439,17 +500,32 @@ function startDraw(f, edit) {
   refreshShape();
 }
 function endDraw() {
-  D.markers.forEach(m => fieldsLayer.removeLayer(m)); D.markers = [];
+  clearMids(); clearMarkers(); D.hist = [];
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
   D.active = false; D.field = null; $('draw').style.display = 'none'; map.invalidateSize();
 }
 function cancelDraw() { endDraw(); }
 map.on('click', (e) => {
   if (H.active && e && e.latlng) { placeHomeMarker(e.latlng); return; }
-  if (D.active && e && e.latlng) { addVertex(e.latlng); refreshShape(); }
+  if (!D.active || !e || !e.latlng) return;
+  if (D.sel) { select(null); refreshShape(); return; }       // pirmas paspaudimas tik nuima žymėjimą
+  snapshot();
+  addVertex(e.latlng, insertIndex(e.latlng));
+  refreshShape();
 });
-$('bUndo').addEventListener('click', () => { const m = D.markers.pop(); if (m) fieldsLayer.removeLayer(m); refreshShape(); });
-$('bClear').addEventListener('click', () => { D.markers.forEach(m => fieldsLayer.removeLayer(m)); D.markers = []; refreshShape(); });
+map.on('zoomend', () => { if (D.active) refreshShape(); });
+$('bUndo').addEventListener('click', () => {
+  const prev = D.hist.pop(); if (!prev) return;
+  clearMarkers(); prev.forEach(p => addVertex(p)); refreshShape();
+});
+$('bDel').addEventListener('click', () => {
+  if (!D.sel) return;
+  snapshot();
+  const m = D.sel, i = D.markers.indexOf(m);
+  select(null); fieldsLayer.removeLayer(m); if (i >= 0) D.markers.splice(i, 1);
+  refreshShape();
+});
+$('bClear').addEventListener('click', () => { if (!D.markers.length) return; snapshot(); clearMarkers(); refreshShape(); });
 $('bCancel').addEventListener('click', cancelDraw);
 $('bDone').addEventListener('click', () => saveContour());
 
