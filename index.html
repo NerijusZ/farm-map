@@ -46,6 +46,8 @@
   #draw .h { color:var(--muted); font-size:13px; margin:2px 0 8px; min-height:18px; }
   #draw .h.err { color:var(--danger); }
   #draw .btns { display:flex; gap:8px; flex-wrap:wrap; }
+  #map.picking path.leaflet-interactive { pointer-events:none !important; }   /* braižant / žymint ūkio vietą laukų kontūrai ir apytiksliai ratai paspaudimų negaudo */
+  #map.picking { cursor:crosshair; }
   .vtx-hit { display:flex; align-items:center; justify-content:center; background:transparent; }   /* didesnė paspaudimo zona pirštui */
   .vtx-hit .vtx { width:18px; height:18px; border-radius:50%; background:#fff; border:3px solid #e65100; box-shadow:0 0 0 1px rgba(0,0,0,.35); box-sizing:border-box; }
   .vtx-hit.sel .vtx { width:24px; height:24px; background:#e65100; border-color:#fff; box-shadow:0 0 0 2px #e65100; }
@@ -266,7 +268,7 @@ function placeHomeMarker(latlng) {
 function startHome(edit) {
   if (D.active) cancelDraw();
   map.closePopup();
-  H.active = true;
+  H.active = true; map.getContainer().classList.add('picking');
   $('homeTitle').textContent = edit ? 'Ūkio vietos keitimas' : 'Ūkio vieta';
   $('homeName').value = FARM_NAME || '';
   $('bHomeSave').disabled = true;
@@ -278,7 +280,7 @@ function startHome(edit) {
 }
 function endHome() {
   if (H.marker) { map.removeLayer(H.marker); H.marker = null; }
-  H.active = false; $('homePanel').style.display = 'none'; map.invalidateSize();
+  H.active = false; if (!D.active) map.getContainer().classList.remove('picking'); $('homePanel').style.display = 'none'; map.invalidateSize();
   setHome(HOME ? { lat: HOME[0], lon: HOME[1] } : null);
 }
 async function postHome(body) {
@@ -490,7 +492,7 @@ function startDraw(f, edit) {
   if (D.active) cancelDraw();
   if (H.active) endHome();
   map.closePopup();
-  D.active = true; D.field = f; D.hist = [];
+  D.active = true; D.field = f; D.hist = []; map.getContainer().classList.add('picking');
   const g = polyOf(f);
   if (edit && g) { const ring = g.coordinates[0].slice(0, -1); ring.forEach(p => addVertex([p[1], p[0]])); }
   else if (hasXY(f)) map.setView([Number(f.lat), Number(f.lon)], Math.max(map.getZoom(), 16));
@@ -502,7 +504,7 @@ function startDraw(f, edit) {
 function endDraw() {
   clearMids(); clearMarkers(); D.hist = [];
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
-  D.active = false; D.field = null; $('draw').style.display = 'none'; map.invalidateSize();
+  D.active = false; D.field = null; if (!H.active) map.getContainer().classList.remove('picking'); $('draw').style.display = 'none'; map.invalidateSize();
 }
 function cancelDraw() { endDraw(); }
 map.on('click', (e) => {
