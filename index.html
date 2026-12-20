@@ -227,23 +227,38 @@ osm.addTo(map);
 const KZS_EXPORT_URL = 'https://www.geoportal.lt/mapproxy/rest/services/zuikvc_kzs5lt/MapServer/export';   // NUSTATYMAS (viešas mapproxy adresas)
 const KZS_LAYERS = 'show:1';        // NUSTATYMAS: 1 – Kontroliniai žemės sklypai (4 – Žemės ūkio naudmenos, pvz. 'show:1,4')
 const KZS_MIN_ZOOM = 13;            // NUSTATYMAS: nuo kokio priartinimo rodomi blokai
-const KzsLayer = L.TileLayer.extend({
-  getTileUrl(c) {
-    const R = 20037508.342789244, n = Math.pow(2, c.z), w = 2 * R / n;
-    const minx = -R + c.x * w, maxy = R - c.y * w, maxx = minx + w, miny = maxy - w;
-    return `${KZS_EXPORT_URL}?bbox=${minx.toFixed(2)},${miny.toFixed(2)},${maxx.toFixed(2)},${maxy.toFixed(2)}&bboxSR=3857&imageSR=3857&size=256,256&dpi=96&format=png32&transparent=true&layers=${encodeURIComponent(KZS_LAYERS)}&f=image`;
+// Blokai užpildyti šviesiai pilka spalva – atskiras sluoksnis su „multiply“ maišymu: pilka vos patamsina pagrindą (matosi ir palydovinis vaizdas), raudonos ribos ryškios.
+// Vienas vaizdas visam matomam plotui (ne kaladėlės): kitaip ArcGIS bloko plotą („19 ha“) užrašo kiekvienoje kaladėlėje ir jis kartojasi.
+map.createPane('kzsPane'); map.getPane('kzsPane').style.zIndex = 250; map.getPane('kzsPane').style.mixBlendMode = 'multiply'; map.getPane('kzsPane').style.pointerEvents = 'none';
+const KzsLayer = L.Layer.extend({
+  options: { pane: 'kzsPane', opacity: 0.9, attribution: 'KŽS © <a href="https://zudc.lt" target="_blank">VĮ Žemės ūkio duomenų centras</a> (CC BY 4.0)' },
+  onAdd(m) { this._seq = 0; this._err = 0; m.on('moveend', this._update, this); this._update(); },
+  onRemove(m) { m.off('moveend', this._update, this); if (this._img) { m.removeLayer(this._img); this._img = null; } this._seq++; },
+  getAttribution() { return this.options.attribution; },
+  _update() {
+    const m = this._map; if (!m) return;
+    if (m.getZoom() < KZS_MIN_ZOOM) { if (this._img) { m.removeLayer(this._img); this._img = null; } this._seq++; return; }
+    const b = m.getBounds(), sw = L.CRS.EPSG3857.project(b.getSouthWest()), ne = L.CRS.EPSG3857.project(b.getNorthEast());
+    const sz = m.getSize(), r = Math.min(window.devicePixelRatio || 1, 2);
+    const url = `${KZS_EXPORT_URL}?bbox=${sw.x.toFixed(1)},${sw.y.toFixed(1)},${ne.x.toFixed(1)},${ne.y.toFixed(1)}&bboxSR=3857&imageSR=3857` +
+      `&size=${Math.round(sz.x * r)},${Math.round(sz.y * r)}&dpi=${Math.round(96 * r)}&format=png32&transparent=true&layers=${encodeURIComponent(KZS_LAYERS)}&f=image`;
+    const seq = ++this._seq, im = new Image();
+    im.onload = () => {
+      if (seq !== this._seq || !this._map) return;          // jau paprašytas naujesnis vaizdas
+      this._err = 0;
+      const ov = L.imageOverlay(url, b, { pane: this.options.pane, opacity: this.options.opacity, interactive: false }).addTo(this._map);
+      if (this._img) this._map.removeLayer(this._img);
+      this._img = ov;
+    };
+    im.onerror = () => { if (seq === this._seq && ++this._err === 2) toast('KŽS blokų sluoksnis šiuo metu nepasiekiamas.'); };
+    im.src = url;
   },
 });
-// Blokai užpildyti šviesiai pilka spalva – atskiras sluoksnis su „multiply“ maišymu: pilka vos patamsina pagrindą (matosi ir palydovinis vaizdas), raudonos ribos ryškios
-map.createPane('kzsPane'); map.getPane('kzsPane').style.zIndex = 250; map.getPane('kzsPane').style.mixBlendMode = 'multiply'; map.getPane('kzsPane').style.pointerEvents = 'none';
-const kzs = new KzsLayer('', { pane: 'kzsPane', minZoom: KZS_MIN_ZOOM, maxZoom: 19, maxNativeZoom: 17, opacity: 0.9, tileSize: 256,
-  attribution: 'KŽS © <a href="https://zudc.lt" target="_blank">VĮ Žemės ūkio duomenų centras</a> (CC BY 4.0)' });
+const kzs = new KzsLayer();
 const kzsPref = (v) => { try { if (v === undefined) return localStorage.getItem('fs_kzs') === '1'; localStorage.setItem('fs_kzs', v ? '1' : '0'); } catch (e) { return false; } };
 L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat }, { 'KŽS blokai': kzs }, { position: 'topright' }).addTo(map);
 if (kzsPref()) kzs.addTo(map);
-let kzsTileErr = 0;
-kzs.on('tileerror', () => { if (++kzsTileErr === 3) toast('KŽS blokų sluoksnis šiuo metu nepasiekiamas.'); });
-map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); kzsTileErr = 0; if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
+map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
 map.on('overlayremove', (e) => { if (e.layer === kzs) kzsPref(false); });
 const fieldsLayer = L.featureGroup().addTo(map);
 let DATA = null, canEdit = false, TOKEN = '';
@@ -342,6 +357,12 @@ function popupFor(f, kind) {
   row(box, 'Sezonas', f.season_year + ' m.');
   const ha = fmtHa(f.area_ha); if (ha) row(box, 'Plotas', ha);
   row(box, 'Kultūros', (f.crops && f.crops.length) ? '🌾 ' + f.crops.join(', ') : 'nenurodyta');
+  if (kind === 'polygon') {   // v8: KŽS blokai (BLOKAS_ID), per kuriuos nubraižytas kontūras (lentelė field_kzs_blocks)
+    const kb = Array.isArray(f.kzs_blocks) ? f.kzs_blocks : [];
+    const one = (x) => { const d = []; if (x.nr) d.push('lauko Nr. ' + x.nr); if (kb.length > 1 && fmtHa(x.ha)) d.push('≈ ' + fmtHa(x.ha)); return x.id + (d.length ? ` (${d.join(', ')})` : ''); };
+    const KZS_MAX = 5;   // daugiau blokų nerodoma, tik „…“
+    row(box, 'KŽS blokai', !f.kzs_checked ? 'nustatomi…' : (kb.length ? kb.slice(0, KZS_MAX).map(one).join(', ') + (kb.length > KZS_MAX ? `, … (dar ${kb.length - KZS_MAX})` : '') : 'nerasta'));
+  }
   if (kind === 'circle') box.appendChild(el('div', 'note', 'Apytikslis ratas pagal plotą. Nubraižykite tikrą kontūrą.'));
   if (kind === 'point') box.appendChild(el('div', 'note', 'Žinoma tik vieta. Nubraižykite lauko kontūrą.'));
   if (canEdit) {
