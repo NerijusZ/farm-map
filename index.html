@@ -222,7 +222,29 @@ const map = L.map('map', { zoomControl: true, attributionControl: true }).setVie
 const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' });
 const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Tiles &copy; Esri' });
 osm.addTo(map);
-L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat }, null, { position: 'topright' }).addTo(map);
+// v7: KŽS blokai (kontroliniai žemės sklypai, KŽS_DR5LT) – deklaravime naudojami blokai. Atviri duomenys, CC BY 4.0, © VĮ Žemės ūkio duomenų centras.
+// Paslaugos kaladėlės yra LKS94 (EPSG:3346), todėl vaizdas prašomas per ArcGIS „export“ iškart Web Mercator (EPSG:3857) projekcijoje.
+const KZS_EXPORT_URL = 'https://www.geoportal.lt/mapproxy/rest/services/zuikvc_kzs5lt/MapServer/export';   // NUSTATYMAS (viešas mapproxy adresas)
+const KZS_LAYERS = 'show:1';        // NUSTATYMAS: 1 – Kontroliniai žemės sklypai (4 – Žemės ūkio naudmenos, pvz. 'show:1,4')
+const KZS_MIN_ZOOM = 13;            // NUSTATYMAS: nuo kokio priartinimo rodomi blokai
+const KzsLayer = L.TileLayer.extend({
+  getTileUrl(c) {
+    const R = 20037508.342789244, n = Math.pow(2, c.z), w = 2 * R / n;
+    const minx = -R + c.x * w, maxy = R - c.y * w, maxx = minx + w, miny = maxy - w;
+    return `${KZS_EXPORT_URL}?bbox=${minx.toFixed(2)},${miny.toFixed(2)},${maxx.toFixed(2)},${maxy.toFixed(2)}&bboxSR=3857&imageSR=3857&size=256,256&dpi=96&format=png32&transparent=true&layers=${encodeURIComponent(KZS_LAYERS)}&f=image`;
+  },
+});
+// Blokai užpildyti šviesiai pilka spalva – atskiras sluoksnis su „multiply“ maišymu: pilka vos patamsina pagrindą (matosi ir palydovinis vaizdas), raudonos ribos ryškios
+map.createPane('kzsPane'); map.getPane('kzsPane').style.zIndex = 250; map.getPane('kzsPane').style.mixBlendMode = 'multiply'; map.getPane('kzsPane').style.pointerEvents = 'none';
+const kzs = new KzsLayer('', { pane: 'kzsPane', minZoom: KZS_MIN_ZOOM, maxZoom: 19, maxNativeZoom: 17, opacity: 0.9, tileSize: 256,
+  attribution: 'KŽS © <a href="https://zudc.lt" target="_blank">VĮ Žemės ūkio duomenų centras</a> (CC BY 4.0)' });
+const kzsPref = (v) => { try { if (v === undefined) return localStorage.getItem('fs_kzs') === '1'; localStorage.setItem('fs_kzs', v ? '1' : '0'); } catch (e) { return false; } };
+L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat }, { 'KŽS blokai': kzs }, { position: 'topright' }).addTo(map);
+if (kzsPref()) kzs.addTo(map);
+let kzsTileErr = 0;
+kzs.on('tileerror', () => { if (++kzsTileErr === 3) toast('KŽS blokų sluoksnis šiuo metu nepasiekiamas.'); });
+map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); kzsTileErr = 0; if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
+map.on('overlayremove', (e) => { if (e.layer === kzs) kzsPref(false); });
 const fieldsLayer = L.featureGroup().addTo(map);
 let DATA = null, canEdit = false, TOKEN = '';
 const HOME_ZOOM = 14;          // ūkio vietos (iš profilio) mastelis
