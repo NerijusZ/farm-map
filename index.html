@@ -57,6 +57,11 @@
   #modal .box { background:var(--card); color:var(--fg); border-radius:12px; padding:16px; max-width:420px; width:100%; }
   #modal .box p { margin:0 0 14px; }
   #modal .btns { display:flex; flex-direction:column; gap:8px; }
+  .popup .kzs { margin:2px 0 0 8px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .btn.mini { font-size:12px; padding:2px 7px; border-radius:6px; }
+  #modal input.nr { display:block; width:100%; box-sizing:border-box; font:inherit; font-size:18px; padding:8px 10px; margin:6px 0 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  #modal .sub { color:var(--muted); font-size:13px; margin:0 0 10px; }
+  #modal .sub.err { color:var(--danger); }
   #homeBtn, #setHomeBtn { position:absolute; left:10px; top:66px; z-index:900; display:none; }
   #setHomeBtn { font-weight:600; }
   #homePanel { display:none; border-top:1px solid var(--line); padding:10px 16px calc(10px + env(safe-area-inset-bottom)); background:var(--card); }
@@ -111,6 +116,7 @@
 const API_URL  = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-data';
 const SAVE_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-save';
 const HOME_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-home';   // workflow „Map: Save Home“
+const KZS_NR_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-kzs-nr';   // workflow „Map: KZS Number“ (lauko Nr. bloke)
 const DEFAULT_CENTER = [55.17, 23.9], DEFAULT_ZOOM = 7;   // Lietuva, kai nėra nė vieno lauko
 
 // ===== Geometrijos pagalbinės funkcijos (be išorinių bibliotekų) =====
@@ -361,11 +367,21 @@ function popupFor(f, kind) {
   row(box, 'Sezonas', f.season_year + ' m.');
   const ha = fmtHa(f.area_ha); if (ha) row(box, 'Plotas', ha);
   row(box, 'Kultūros', (f.crops && f.crops.length) ? '🌾 ' + f.crops.join(', ') : 'nenurodyta');
-  if (kind === 'polygon') {   // v8: KŽS blokai (BLOKAS_ID), per kuriuos nubraižytas kontūras (lentelė field_kzs_blocks)
+  if (kind === 'polygon') {   // v8: KŽS blokai (BLOKAS_ID) ir v9: lauko numeris bloke (✏️ – įvesti / keisti)
     const kb = Array.isArray(f.kzs_blocks) ? f.kzs_blocks : [];
-    const one = (x) => { const d = []; if (x.nr) d.push('lauko Nr. ' + x.nr); if (kb.length > 1 && fmtHa(x.ha)) d.push('≈ ' + fmtHa(x.ha)); return x.id + (d.length ? ` (${d.join(', ')})` : ''); };
     const KZS_MAX = 5;   // daugiau blokų nerodoma, tik „…“
-    row(box, 'KŽS blokai', !f.kzs_checked ? 'nustatomi…' : (kb.length ? kb.slice(0, KZS_MAX).map(one).join(', ') + (kb.length > KZS_MAX ? `, … (dar ${kb.length - KZS_MAX})` : '') : 'nerasta'));
+    if (!f.kzs_checked) row(box, 'KŽS blokai', 'nustatomi…');
+    else if (!kb.length) row(box, 'KŽS blokai', 'nerasta');
+    else {
+      box.appendChild(el('div', 'k', 'KŽS blokai:'));
+      for (const x of kb.slice(0, KZS_MAX)) {
+        const d = el('div', 'kzs');
+        d.appendChild(document.createTextNode(x.id + (kb.length > 1 && fmtHa(x.ha) ? ` (≈ ${fmtHa(x.ha)})` : '') + ' · Nr. ' + (x.nr ? x.nr : '—')));
+        if (canEdit) d.appendChild(btn('✏️', 'mini', () => editKzsNr(f, x)));
+        box.appendChild(d);
+      }
+      if (kb.length > KZS_MAX) box.appendChild(el('div', 'kzs', `… (dar ${kb.length - KZS_MAX})`));
+    }
   }
   if (kind === 'circle') box.appendChild(el('div', 'note', 'Apytikslis ratas pagal plotą. Nubraižykite tikrą kontūrą.'));
   if (kind === 'point') box.appendChild(el('div', 'note', 'Žinoma tik vieta. Nubraižykite lauko kontūrą.'));
@@ -616,6 +632,54 @@ async function deleteContour(f) {
     const r = await post({ token: TOKEN, field_id: f.field_id, action: 'delete' });
     if (r.status === 'deleted') { toast('Kontūras panaikintas'); await loadData(null); } else toast(describe(r));
   } catch (e) { toast('Nepavyko panaikinti. Bandykite dar kartą.'); }
+}
+
+// ===================== LAUKO NR. KŽS BLOKE =====================
+// Užimti numeriai – iš to paties sezono kitų laukų (Map: Data API); galutinę patikrą daro serveris.
+function takenNrs(f, blockId) {
+  const out = [];
+  for (const o of ((DATA && DATA.fields) || [])) {
+    if (o.field_id === f.field_id) continue;
+    for (const x of (o.kzs_blocks || [])) if (x.id === blockId && x.nr) out.push({ nr: x.nr, name: o.name });
+  }
+  return out.sort((a, b) => a.nr - b.nr);
+}
+function editKzsNr(f, x) {
+  map.closePopup();
+  const box = $('modalText'); box.textContent = '';
+  box.appendChild(el('div', '', `Lauko „${f.name}“ numeris bloke ${x.id}`));
+  const inp = document.createElement('input');
+  inp.className = 'nr'; inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = '1'; inp.max = '999'; inp.step = '1';
+  inp.placeholder = 'pvz. 2'; inp.value = x.nr ? String(x.nr) : '';
+  box.appendChild(inp);
+  const taken = takenNrs(f, x.id);
+  const sub = el('div', 'sub', taken.length ? 'Užimta: ' + taken.map(t => `${t.nr} (${t.name})`).join(', ') : 'Šiame bloke kitų laukų numerių dar nėra.');
+  box.appendChild(sub);
+  const say = (t) => { sub.textContent = t; sub.classList.add('err'); };
+  const close = () => { $('modal').style.display = 'none'; };
+  const send = async (nr) => {
+    try {
+      const res = await fetch(KZS_NR_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ token: TOKEN, field_id: f.field_id, block_id: x.id, nr }) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const r = await res.json();
+      if (r.status === 'saved' || r.status === 'cleared') {
+        close(); toast(r.status === 'saved' ? `Lauko Nr. ${r.nr} išsaugotas` : 'Lauko numeris pašalintas');
+        await loadData(f.field_id, null);
+      } else say(r.status === 'invalid_token' ? 'Nuoroda nebegalioja. Paprašykite asistento naujo žemėlapio.' : (r.message || 'Nepavyko išsaugoti.'));
+    } catch (e) { say('Nepavyko išsaugoti. Patikrinkite ryšį ir bandykite dar kartą.'); }
+  };
+  const bs = $('modalBtns'); bs.textContent = '';
+  bs.appendChild(btn('Išsaugoti', 'primary', () => {
+    const v = inp.value.trim();
+    if (v === '') return send(null);
+    if (!/^\d{1,3}$/.test(v) || Number(v) < 1) return say('Įveskite sveikąjį skaičių nuo 1 iki 999.');
+    if (taken.some(t => t.nr === Number(v))) return say(`Nr. ${Number(v)} šiame bloke jau turi laukas „${taken.find(t => t.nr === Number(v)).name}“.`);
+    send(Number(v));
+  }));
+  if (x.nr) bs.appendChild(btn('Pašalinti numerį', 'danger', () => send(null)));
+  bs.appendChild(btn('Atšaukti', '', close));
+  $('modal').style.display = 'flex';
+  setTimeout(() => { try { inp.focus(); } catch (e) {} }, 50);
 }
 
 // ===================== DUOMENYS =====================
