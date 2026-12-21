@@ -63,6 +63,7 @@
   #modal .sub { color:var(--muted); font-size:13px; margin:0 0 10px; }
   #modal .sub.err { color:var(--danger); }
   #homeBtn, #setHomeBtn { position:absolute; left:10px; top:66px; z-index:900; display:none; }
+  #kzsBtn { position:absolute; left:10px; bottom:28px; z-index:900; display:none; }
   #setHomeBtn { font-weight:600; }
   #homePanel { display:none; border-top:1px solid var(--line); padding:10px 16px calc(10px + env(safe-area-inset-bottom)); background:var(--card); }
   #homePanel .t { font-weight:600; }
@@ -82,6 +83,7 @@
   <div id="map"></div>
   <button class="btn" id="homeBtn" type="button">🚩 Mano ūkis</button>
   <button class="btn primary" id="setHomeBtn" type="button">📍 Nustatyti ūkio koordinates</button>
+  <button class="btn" id="kzsBtn" type="button">🔄 Atnaujinti KŽS blokus</button>
   <div id="nocoords"></div>
   <div id="draw">
     <div class="t" id="drawTitle"></div>
@@ -117,6 +119,7 @@ const API_URL  = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-data';
 const SAVE_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-save';
 const HOME_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-home';   // workflow „Map: Save Home“
 const KZS_NR_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-kzs-nr';   // workflow „Map: KZS Number“ (lauko Nr. bloke)
+const KZS_REFRESH_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-kzs-refresh';   // workflow „Map: KZS Refresh“ (sezono blokų atnaujinimas)
 const DEFAULT_CENTER = [55.17, 23.9], DEFAULT_ZOOM = 7;   // Lietuva, kai nėra nė vieno lauko
 
 // ===== Geometrijos pagalbinės funkcijos (be išorinių bibliotekų) =====
@@ -268,8 +271,8 @@ L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat, 'Be fono': noBase }, 
 map.on('baselayerchange', (e) => { map.getContainer().classList.toggle('nobase', e.layer === noBase);
   if (e.layer === noBase && !map.hasLayer(kzs)) toast('Įjunkite „KŽS blokai“, kad matytumėte blokus.'); });
 if (kzsPref()) kzs.addTo(map);
-map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
-map.on('overlayremove', (e) => { if (e.layer === kzs) kzsPref(false); });
+map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); updateKzsBtn(); if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
+map.on('overlayremove', (e) => { if (e.layer === kzs) { kzsPref(false); updateKzsBtn(); } });
 const fieldsLayer = L.featureGroup().addTo(map);
 let DATA = null, canEdit = false, TOKEN = '';
 const HOME_ZOOM = 14;          // ūkio vietos (iš profilio) mastelis
@@ -323,11 +326,11 @@ function startHome(edit) {
   $('homeBtn').style.display = 'none'; $('setHomeBtn').style.display = 'none';
   if (edit && HOME) { placeHomeMarker(L.latLng(HOME[0], HOME[1])); map.setView(HOME, Math.max(map.getZoom(), HOME_ZOOM)); homeHint('Nutempkite 🚩 arba spustelėkite naują vietą.'); }
   else homeHint(map.getZoom() < 12 ? 'Priartinkite žemėlapį ir spustelėkite ties ūkio sodyba.' : 'Spustelėkite žemėlapyje ties ūkio sodyba.');
-  $('homePanel').style.display = 'block'; map.invalidateSize();
+  $('homePanel').style.display = 'block'; map.invalidateSize(); updateKzsBtn();
 }
 function endHome() {
   if (H.marker) { map.removeLayer(H.marker); H.marker = null; }
-  H.active = false; if (!D.active) map.getContainer().classList.remove('picking'); $('homePanel').style.display = 'none'; map.invalidateSize();
+  H.active = false; if (!D.active) map.getContainer().classList.remove('picking'); $('homePanel').style.display = 'none'; map.invalidateSize(); updateKzsBtn();
   setHome(HOME ? { lat: HOME[0], lon: HOME[1] } : null);
 }
 async function postHome(body) {
@@ -561,13 +564,13 @@ function startDraw(f, edit) {
   else if (hasXY(f)) map.setView([Number(f.lat), Number(f.lon)], Math.max(map.getZoom(), 16));
   else if (HOME && map.getZoom() < HOME_ZOOM) map.setView(HOME, 15);      // lauko vietos nėra: pradedame ties ūkio vieta
   $('drawTitle').textContent = (edit ? 'Kontūro keitimas: ' : 'Kontūro braižymas: ') + (f.name || '');
-  $('draw').style.display = 'block'; map.invalidateSize();
+  $('draw').style.display = 'block'; map.invalidateSize(); updateKzsBtn();
   refreshShape();
 }
 function endDraw() {
   clearMids(); clearMarkers(); D.hist = [];
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
-  D.active = false; D.field = null; if (!H.active) map.getContainer().classList.remove('picking'); $('draw').style.display = 'none'; map.invalidateSize();
+  D.active = false; D.field = null; if (!H.active) map.getContainer().classList.remove('picking'); $('draw').style.display = 'none'; map.invalidateSize(); updateKzsBtn();
 }
 function cancelDraw() { endDraw(); }
 map.on('click', (e) => {
@@ -682,6 +685,32 @@ function editKzsNr(f, x) {
   setTimeout(() => { try { inp.focus(); } catch (e) {} }, 50);
 }
 
+// ===================== KŽS BLOKŲ ATNAUJINIMAS (visam sezonui) =====================
+// Mygtukas matomas, kai įjungtas „KŽS blokai“ sluoksnis ir sezone yra nubraižytų laukų. Rezultatas siunčiamas į Telegram pokalbį.
+function updateKzsBtn() {
+  const has = ((DATA && DATA.fields) || []).some(f => polyOf(f));
+  $('kzsBtn').style.display = map.hasLayer(kzs) && has && !D.active && !H.active ? 'block' : 'none';
+}
+$('kzsBtn').addEventListener('click', async () => {
+  const n = ((DATA && DATA.fields) || []).filter(f => polyOf(f)).length;
+  const ok = await ask(`Atnaujinti visų ${SEASON} m. sezono laukų KŽS blokus pagal naujausius ŽŪDC duomenis? Laukų su kontūru: ${n}. Lauko numeriai bloke bus išsaugoti.`,
+    [{ label: 'Taip', cls: 'primary', value: true }, { label: 'Ne', value: false }]);
+  if (!ok) return;
+  $('kzsBtn').disabled = true;
+  try {
+    const res = await fetch(KZS_REFRESH_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ token: TOKEN, season: SEASON }) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const r = await res.json();
+    if (r.status === 'started') {
+      toast('Atnaujinama… Rezultatą atsiųsiu į pokalbį (iki 1–2 min.).');
+      setTimeout(() => { loadData(null).catch(() => {}); $('kzsBtn').disabled = false; }, 60000);   // žemėlapis atnaujinamas po minutės
+      return;
+    }
+    toast(r.status === 'invalid_token' ? 'Nuoroda nebegalioja. Paprašykite asistento naujo žemėlapio.' : (r.message || 'Nepavyko pradėti atnaujinimo.'));
+  } catch (e) { toast('Nepavyko pradėti atnaujinimo. Patikrinkite ryšį.'); }
+  $('kzsBtn').disabled = false;
+});
+
 // ===================== DUOMENYS =====================
 async function switchSeason(y) {
   if (D.active) cancelDraw();
@@ -702,6 +731,7 @@ async function loadData(focusId, season) {
   renderSeasons(data);
   setHome(data.home);
   render(data, !focusId);
+  updateKzsBtn();
   if (focusId) {
     const f = (data.fields || []).find(x => x.field_id === focusId), g = polyOf(f);
     if (g) map.fitBounds(L.latLngBounds(g.coordinates[0].map(p => [p[1], p[0]])), { padding: [40, 40], maxZoom: 18 });
