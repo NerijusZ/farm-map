@@ -20,6 +20,7 @@
   #seasons .btn { padding:5px 14px; white-space:nowrap; }
   #seasons .btn.on { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600; }
   #map { flex:1; min-height:200px; }
+  #map.nobase { background:#fff; }   /* „Be fono“ – baltas pagrindas */
   #nocoords { border-top:1px solid var(--line); padding:8px 16px; font-size:13px; color:var(--muted); max-height:30%; overflow:auto; display:none; }
   #nocoords strong { color:var(--fg); }
   #nocoords ul { margin:4px 0 0; padding:0; list-style:none; }
@@ -256,7 +257,10 @@ const KzsLayer = L.Layer.extend({
 });
 const kzs = new KzsLayer();
 const kzsPref = (v) => { try { if (v === undefined) return localStorage.getItem('fs_kzs') === '1'; localStorage.setItem('fs_kzs', v ? '1' : '0'); } catch (e) { return false; } };
-L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat }, { 'KŽS blokai': kzs }, { position: 'topright' }).addTo(map);
+const noBase = L.layerGroup();   // v8.1: „Be fono“ – be žemėlapio ir palydovinio vaizdo (pvz. matyti tik KŽS blokus)
+L.control.layers({ 'Žemėlapis': osm, 'Palydovinis': sat, 'Be fono': noBase }, { 'KŽS blokai': kzs }, { position: 'topright' }).addTo(map);
+map.on('baselayerchange', (e) => { map.getContainer().classList.toggle('nobase', e.layer === noBase);
+  if (e.layer === noBase && !map.hasLayer(kzs)) toast('Įjunkite „KŽS blokai“, kad matytumėte blokus.'); });
 if (kzsPref()) kzs.addTo(map);
 map.on('overlayadd', (e) => { if (e.layer !== kzs) return; kzsPref(true); if (map.getZoom() < KZS_MIN_ZOOM) toast('KŽS blokai matomi priartinus.'); });
 map.on('overlayremove', (e) => { if (e.layer === kzs) kzsPref(false); });
