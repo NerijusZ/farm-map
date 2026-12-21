@@ -47,6 +47,11 @@
   #draw .h { color:var(--muted); font-size:13px; margin:2px 0 8px; min-height:18px; }
   #draw .h.err { color:var(--danger); }
   #draw .btns { display:flex; gap:8px; flex-wrap:wrap; }
+  .vtx-hit.hole .vtx { border-color:#6a1b9a; }   /* išskirto plotelio taškai – violetiniai */
+  .vtx-hit.hole.sel .vtx { background:#6a1b9a; box-shadow:0 0 0 2px #6a1b9a; }
+  .vtx-hit.hole .mid { border-color:#6a1b9a; }
+  .vtx-hit.dim { opacity:.55; }
+  .popup .use { color:#2e7d32; }
   #map.picking path.leaflet-interactive { pointer-events:none !important; }   /* braižant / žymint ūkio vietą laukų kontūrai ir apytiksliai ratai paspaudimų negaudo */
   #map.picking { cursor:crosshair; }
   .vtx-hit { display:flex; align-items:center; justify-content:center; background:transparent; }   /* didesnė paspaudimo zona pirštui */
@@ -91,6 +96,8 @@
     <div class="btns">
       <button class="btn" id="bUndo">↶ Atšaukti</button>
       <button class="btn danger" id="bDel" style="display:none">🗑 Pašalinti tašką</button>
+      <button class="btn" id="bHole">➖ Išskirti plotą</button>
+      <button class="btn danger" id="bHoleDel" style="display:none">🗑 Pašalinti plotelį</button>
       <button class="btn" id="bClear">Išvalyti</button>
       <button class="btn primary" id="bDone">Išsaugoti</button>
       <button class="btn" id="bCancel">Atsisakyti</button>
@@ -123,36 +130,43 @@ const KZS_REFRESH_URL = 'https://n8n.srv1966090.hstgr.cloud/webhook/farm-map-kzs
 const DEFAULT_CENTER = [55.17, 23.9], DEFAULT_ZOOM = 7;   // Lietuva, kai nėra nė vieno lauko
 
 // ===== Geometrijos pagalbinės funkcijos (be išorinių bibliotekų) =====
-// Įvestis: GeoJSON Polygon { type:'Polygon', coordinates:[ [ [lon,lat], ... ] ] }
+// Įvestis: GeoJSON Polygon { type:'Polygon', coordinates:[ išorinis kontūras, plotelis 1, plotelis 2, ... ] }
+// v2: išskirti ploteliai (GeoJSON „skylės“) – tik lauko viduje, nekertantys lauko ribos ir vienas kito; neįskaičiuojami į naudingą plotą.
 const LT = { minLat: 53.85, maxLat: 56.50, minLon: 20.90, maxLon: 26.90 };   // Lietuvos apimantis stačiakampis
-const LIMITS = { minVertices: 3, maxVertices: 500, minHa: 0.01, maxHa: 5000 };
+const LIMITS = { minVertices: 3, maxVertices: 500, minHa: 0.01, maxHa: 5000, maxHoles: 30, minHoleHa: 0.01 };
 
 function analyzePolygon(gj) {
   const bad = (code, message) => ({ ok: false, code, message });
   if (!gj || gj.type !== 'Polygon' || !Array.isArray(gj.coordinates) || !Array.isArray(gj.coordinates[0])) return bad('bad_format', 'Neteisingas kontūro formatas.');
-  if (gj.coordinates.length > 1) return bad('holes', 'Kontūras su skylėmis nepalaikomas.');
-  let ring = [];
-  for (const p of gj.coordinates[0]) {
-    if (!Array.isArray(p) || p.length < 2) return bad('bad_format', 'Neteisingas kontūro taškas.');
-    const lon = Number(p[0]), lat = Number(p[1]);
-    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return bad('bad_format', 'Neteisingas kontūro taškas.');
-    ring.push([Math.round(lon * 1e6) / 1e6, Math.round(lat * 1e6) / 1e6]);
+  if (gj.coordinates.length - 1 > LIMITS.maxHoles) return bad('too_many_holes', `Per daug išskirtų plotelių (daugiausia ${LIMITS.maxHoles}).`);
+  const rings = [];
+  for (let r = 0; r < gj.coordinates.length; r++) {
+    const src = gj.coordinates[r];
+    if (!Array.isArray(src)) return bad('bad_format', 'Neteisingas kontūro formatas.');
+    let ring = [];
+    for (const p of src) {
+      if (!Array.isArray(p) || p.length < 2) return bad('bad_format', 'Neteisingas kontūro taškas.');
+      const lon = Number(p[0]), lat = Number(p[1]);
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return bad('bad_format', 'Neteisingas kontūro taškas.');
+      ring.push([Math.round(lon * 1e6) / 1e6, Math.round(lat * 1e6) / 1e6]);
+    }
+    // uždaryta grandinė -> atvira; pašaliname iš eilės pasikartojančius taškus
+    if (ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]) ring.pop();
+    ring = ring.filter((p, i) => i === 0 || p[0] !== ring[i - 1][0] || p[1] !== ring[i - 1][1]);
+    const who = r === 0 ? 'Kontūrui' : `Ploteliui ${r}`;
+    if (ring.length < LIMITS.minVertices) return bad('too_few', `${who} reikia bent 3 taškų.`);
+    if (ring.length > LIMITS.maxVertices) return bad('too_many', `Per daug taškų (daugiausia ${LIMITS.maxVertices}).`);
+    rings.push(ring);
   }
-  // uždaryta grandinė -> atvira; pašaliname iš eilės pasikartojančius taškus
-  if (ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]) ring.pop();
-  ring = ring.filter((p, i) => i === 0 || p[0] !== ring[i - 1][0] || p[1] !== ring[i - 1][1]);
-  if (ring.length < LIMITS.minVertices) return bad('too_few', 'Kontūrui reikia bent 3 taškų.');
-  if (ring.length > LIMITS.maxVertices) return bad('too_many', `Per daug taškų (daugiausia ${LIMITS.maxVertices}).`);
-  for (const [lon, lat] of ring) {
+  const outer = rings[0];
+  for (const [lon, lat] of outer) {
     if (lat < LT.minLat || lat > LT.maxLat || lon < LT.minLon || lon > LT.maxLon) return bad('outside', 'Kontūras už Lietuvos ribų.');
   }
   // lokali plokščioji projekcija metrais (pakankamai tiksli lauko dydžio objektams)
-  const lat0 = ring.reduce((s, p) => s + p[1], 0) / ring.length;
-  const lon0 = ring.reduce((s, p) => s + p[0], 0) / ring.length;
+  const lat0 = outer.reduce((s, p) => s + p[1], 0) / outer.length;
+  const lon0 = outer.reduce((s, p) => s + p[0], 0) / outer.length;
   const R = 6371008.8, k = Math.PI / 180, cosL = Math.cos(lat0 * k);
-  const xy = ring.map(([lon, lat]) => [(lon - lon0) * k * R * cosL, (lat - lat0) * k * R]);
-  // savikirtų patikra (O(n^2))
-  const n = xy.length;
+  const XY = rings.map(ring => ring.map(([lon, lat]) => [(lon - lon0) * k * R * cosL, (lat - lat0) * k * R]));
   const orient = (a, b, c) => { const v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); return v > 1e-9 ? 1 : v < -1e-9 ? -1 : 0; };
   const onSeg = (a, b, c) => Math.min(a[0], b[0]) - 1e-9 <= c[0] && c[0] <= Math.max(a[0], b[0]) + 1e-9 && Math.min(a[1], b[1]) - 1e-9 <= c[1] && c[1] <= Math.max(a[1], b[1]) + 1e-9;
   const cross = (a, b, c, d) => {
@@ -160,29 +174,62 @@ function analyzePolygon(gj) {
     if (o1 !== o2 && o3 !== o4) return true;
     return (o1 === 0 && onSeg(a, b, c)) || (o2 === 0 && onSeg(a, b, d)) || (o3 === 0 && onSeg(c, d, a)) || (o4 === 0 && onSeg(c, d, b));
   };
-  for (let i = 0; i < n; i++) {
-    const a = xy[i], b = xy[(i + 1) % n];
-    for (let j = i + 1; j < n; j++) {
-      if (j === i || (j + 1) % n === i || (i + 1) % n === j) continue;   // gretimi kraštiniai dalinasi tašku
-      if (cross(a, b, xy[j], xy[(j + 1) % n])) return bad('self_intersect', 'Kontūras kerta pats save. Sutvarkykite taškų eiliškumą.');
+  const inside = (pt, xy) => { let c = false; for (let a = 0, b = xy.length - 1; a < xy.length; b = a++) {
+    const [xi, yi] = xy[a], [xj, yj] = xy[b];
+    if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)) c = !c; } return c; };
+  const signed = (xy) => { let s = 0; for (let i = 0; i < xy.length; i++) { const [x1, y1] = xy[i], [x2, y2] = xy[(i + 1) % xy.length]; s += x1 * y2 - x2 * y1; } return s / 2; };
+  // savikirtų patikra kiekvienam žiedui (O(n^2))
+  for (let r = 0; r < XY.length; r++) {
+    const xy = XY[r], n = xy.length;
+    for (let i = 0; i < n; i++) {
+      const a = xy[i], b = xy[(i + 1) % n];
+      for (let j = i + 1; j < n; j++) {
+        if (j === i || (j + 1) % n === i || (i + 1) % n === j) continue;   // gretimi kraštiniai dalinasi tašku
+        if (cross(a, b, xy[j], xy[(j + 1) % n])) return bad('self_intersect', r === 0 ? 'Kontūras kerta pats save. Sutvarkykite taškų eiliškumą.' : `Plotelis ${r} kerta pats save. Sutvarkykite taškų eiliškumą.`);
+      }
     }
   }
-  // plotas ir svorio centras (shoelace)
+  // žiedai tarpusavyje: plotelio kraštinės negali kirsti ar liesti lauko ribos ir kitų plotelių
+  const ringsCross = (p, q) => { for (let i = 0; i < p.length; i++) for (let j = 0; j < q.length; j++)
+    if (cross(p[i], p[(i + 1) % p.length], q[j], q[(j + 1) % q.length])) return true; return false; };
+  for (let r = 1; r < XY.length; r++) {
+    if (ringsCross(XY[r], XY[0]) || !XY[r].every(p => inside(p, XY[0]))) return bad('hole_outside', `Plotelis ${r} turi būti lauko viduje ir neliesti lauko ribos.`);
+    for (let q = 1; q < r; q++) {
+      if (ringsCross(XY[r], XY[q]) || inside(XY[r][0], XY[q]) || inside(XY[q][0], XY[r])) return bad('hole_overlap', `Ploteliai ${q} ir ${r} persidengia.`);
+    }
+  }
+  // plotai: visas (išorinis kontūras) ir išskirti ploteliai
+  const area_m2 = Math.abs(signed(XY[0]));
+  if (area_m2 === 0) return bad('zero_area', 'Kontūro plotas lygus nuliui.');
+  const area_ha = area_m2 / 10000;
+  if (area_ha < LIMITS.minHa) return bad('too_small', 'Kontūras per mažas.');
+  if (area_ha > LIMITS.maxHa) return bad('too_big', 'Kontūras per didelis.');
+  let holes_m2 = 0;
+  for (let r = 1; r < XY.length; r++) {
+    const a = Math.abs(signed(XY[r]));
+    if (a / 10000 < LIMITS.minHoleHa) return bad('hole_small', `Plotelis ${r} per mažas (mažiausiai ${String(LIMITS.minHoleHa).replace('.', ',')} ha).`);
+    holes_m2 += a;
+  }
+  if ((area_m2 - holes_m2) / 10000 < LIMITS.minHa) return bad('too_small', 'Atėmus plotelius, naudingo ploto beveik nelieka.');
+  // svorio centras – išorinio kontūro (shoelace)
+  const xy = XY[0], n = xy.length;
   let A2 = 0, cx = 0, cy = 0;
   for (let i = 0; i < n; i++) {
     const [x1, y1] = xy[i], [x2, y2] = xy[(i + 1) % n], c = x1 * y2 - x2 * y1;
     A2 += c; cx += (x1 + x2) * c; cy += (y1 + y2) * c;
   }
-  const area_m2 = Math.abs(A2) / 2;
-  if (area_m2 === 0) return bad('zero_area', 'Kontūro plotas lygus nuliui.');
-  const area_ha = area_m2 / 10000;
-  if (area_ha < LIMITS.minHa) return bad('too_small', 'Kontūras per mažas.');
-  if (area_ha > LIMITS.maxHa) return bad('too_big', 'Kontūras per didelis.');
   cx = cx / (3 * A2); cy = cy / (3 * A2);
   const clon = lon0 + cx / (R * cosL) / k, clat = lat0 + cy / R / k;
-  const closed = ring.concat([ring[0]]);
-  return { ok: true, geojson: { type: 'Polygon', coordinates: [closed] }, area_ha: Math.round(area_ha * 10000) / 10000,
-    lat: Math.round(clat * 1e6) / 1e6, lon: Math.round(clon * 1e6) / 1e6, vertices: ring.length };
+  // ploteliai sukami priešinga kryptimi nei išorinis kontūras (GeoJSON skylių taisyklė)
+  const outSign = Math.sign(signed(XY[0]));
+  const coords = rings.map((ring, r) => {
+    let rr = ring;
+    if (r > 0 && Math.sign(signed(XY[r])) === outSign) rr = ring.slice().reverse();
+    return rr.concat([rr[0]]);
+  });
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  return { ok: true, geojson: { type: 'Polygon', coordinates: coords }, area_ha: r4(area_ha), holes_ha: r4(holes_m2 / 10000), net_ha: r4((area_m2 - holes_m2) / 10000),
+    holes: rings.length - 1, lat: Math.round(clat * 1e6) / 1e6, lon: Math.round(clon * 1e6) / 1e6, vertices: outer.length };
 }
 
 
@@ -368,7 +415,15 @@ function popupFor(f, kind) {
   const box = el('div', 'popup');
   box.appendChild(el('h2', '', f.name || '(be pavadinimo)'));
   row(box, 'Sezonas', f.season_year + ' m.');
-  const ha = fmtHa(f.area_ha); if (ha) row(box, 'Plotas', ha);
+  // v11: su išskirtais ploteliais – „Visas plotas“ (ūkininko įvestas; jei neįvestas – kontūro) ir „Naudingas“ (visas − ploteliai)
+  const gA = (kind === 'polygon' && polyOf(f).coordinates.length > 1) ? analyzePolygon(polyOf(f)) : null;
+  if (gA && gA.ok && gA.holes) {
+    const whole = Number(f.area_ha) > 0 ? Number(f.area_ha) : gA.area_ha;
+    row(box, 'Visas plotas', fmtHa(whole));
+    const d = el('div', 'use'); d.appendChild(el('span', 'k', 'Naudingas: '));
+    d.appendChild(document.createTextNode(`${fmtHa(Math.max(0, Math.round((whole - gA.holes_ha) * 100) / 100))} (išskirta ${fmtHa(gA.holes_ha)}, plotel.: ${gA.holes})`));
+    box.appendChild(d);
+  } else { const ha = fmtHa(f.area_ha); if (ha) row(box, 'Plotas', ha); }
   row(box, 'Kultūros', (f.crops && f.crops.length) ? '🌾 ' + f.crops.join(', ') : 'nenurodyta');
   if (kind === 'polygon') {   // v8: KŽS blokai (BLOKAS_ID) ir v9: lauko numeris bloke (✏️ – įvesti / keisti)
     const kb = Array.isArray(f.kzs_blocks) ? f.kzs_blocks : [];
@@ -425,9 +480,11 @@ function render(data, fit) {
     let layer = null, kind = null;
     if (g) {
       kind = 'polygon';
-      const ll = g.coordinates[0].map(p => [p[1], p[0]]);
-      layer = L.polygon(ll, { color: '#1b5e20', weight: 2, fillColor: '#43a047', fillOpacity: 0.35 });
-      ll.forEach(p => pts.push(p));
+      const all = g.coordinates.filter(c => Array.isArray(c) && c.length >= 4).map(c => c.map(p => [p[1], p[0]]));
+      layer = L.polygon(all, { color: '#1b5e20', weight: 2, fillColor: '#43a047', fillOpacity: 0.35 });
+      all[0].forEach(p => pts.push(p));
+      // v11: išskirti ploteliai – violetinė punktyrinė riba (neįskaičiuojami į naudingą plotą)
+      all.slice(1).forEach(h => L.polygon(h, { color: '#6a1b9a', weight: 1.5, dashArray: '4 4', fillColor: '#ce93d8', fillOpacity: 0.25, interactive: false }).addTo(fieldsLayer));
     } else if (hasXY(f) && Number(f.area_ha) > 0) {
       kind = 'circle';
       layer = L.circle([Number(f.lat), Number(f.lon)], { radius: Math.sqrt(Number(f.area_ha) * 10000 / Math.PI), color: '#e65100', weight: 2, dashArray: '6 5', fillColor: '#ffb74d', fillOpacity: 0.25 });
@@ -473,12 +530,28 @@ function render(data, fit) {
 // ===================== BRAIŽYMAS =====================
 // v5: paspaudus žemėlapį taškas įterpiamas į ARTIMIAUSIĄ kraštinę (ne į galą); kraštinių viduryje – pusiaukelės taškai ◦
 // (patempus arba paspaudus atsiranda naujas taškas); paspaudus tašką – „🗑 Pašalinti tašką“; „↶ Atšaukti“ atšaukia paskutinį veiksmą.
+// v11: „➖ Išskirti plotą“ – lauko viduje braižomi ploteliai, kurie neįskaičiuojami į naudingą plotą (GeoJSON skylės).
+//      D.rings[0] – lauko kontūras, D.rings[1..] – ploteliai; D.cur – kuris žiedas dabar braižomas (į jį dedami nauji taškai).
 const MID_MIN_ZOOM = 15;       // NUSTATYMAS: nuo kokio priartinimo rodomi pusiaukelės taškai ◦ (mažesnis skaičius – rodomi iš toliau; 19 – beveik niekada)
-const D = { field: null, markers: [], mids: [], shape: null, active: false, sel: null, hist: [] };
-const vtxIcon = (cls) => L.divIcon({ className: 'vtx-hit', html: `<span class="${cls}"></span>`, iconSize: [34, 34], iconAnchor: [17, 17] });
-function drawLatLngs() { return D.markers.map(m => m.getLatLng()); }
-function toGeoJson() { const c = drawLatLngs().map(p => [p.lng, p.lat]); return { type: 'Polygon', coordinates: [c] }; }
-function snapshot() { D.hist.push(drawLatLngs().map(p => [p.lat, p.lng])); if (D.hist.length > 200) D.hist.shift(); }
+const D = { field: null, rings: [[]], cur: 0, markers: [], mids: [], shape: null, extras: [], active: false, sel: null, hist: [] };
+const vtxIcon = (cls, hole, dim) => L.divIcon({ className: 'vtx-hit' + (hole ? ' hole' : '') + (dim ? ' dim' : ''), html: `<span class="${cls}"></span>`, iconSize: [34, 34], iconAnchor: [17, 17] });
+const ringLL = (ring) => ring.map(m => m.getLatLng());
+function drawLatLngs() { return ringLL(D.markers); }
+function setCur(i) {
+  if (i < 0 || i >= D.rings.length) i = 0;
+  D.cur = i; D.markers = D.rings[i];
+  D.rings.forEach((ring, r) => ring.forEach(m => m.setIcon(vtxIcon('vtx', r > 0, r !== i))));
+  if (D.sel && D.sel.getElement()) D.sel.getElement().classList.add('sel');
+}
+function pruneHoles() {                          // tušti ploteliai pašalinami
+  const keep = D.rings.filter((ring, r) => r === 0 || ring.length > 0);
+  if (keep.length !== D.rings.length) { const cur = D.rings[D.cur]; D.rings = keep; setCur(Math.max(0, D.rings.indexOf(cur))); }
+}
+function toGeoJson() {
+  const c = D.rings.filter((ring, r) => r === 0 || ring.length).map(ring => ringLL(ring).map(p => [p.lng, p.lat]));
+  return { type: 'Polygon', coordinates: c };
+}
+function snapshot() { D.hist.push({ cur: D.cur, rings: D.rings.map(ring => ringLL(ring).map(p => [p.lat, p.lng])) }); if (D.hist.length > 200) D.hist.shift(); }
 function select(m) {
   if (D.sel && D.sel.getElement()) D.sel.getElement().classList.remove('sel');
   D.sel = m || null;
@@ -486,15 +559,19 @@ function select(m) {
   $('bDel').style.display = D.sel ? '' : 'none';
 }
 function clearMids() { D.mids.forEach(m => fieldsLayer.removeLayer(m)); D.mids = []; }
-function clearMarkers() { select(null); D.markers.forEach(m => fieldsLayer.removeLayer(m)); D.markers = []; }
-function addVertex(latlng, idx) {
-  const m = L.marker(latlng, { draggable: true, icon: vtxIcon('vtx'), zIndexOffset: 1000 });
-  m.on('dragstart', () => { snapshot(); select(null); clearMids(); });
+function clearMarkers() { select(null); D.rings.forEach(ring => ring.forEach(m => fieldsLayer.removeLayer(m))); D.rings = [[]]; D.cur = 0; D.markers = D.rings[0]; }
+function addVertex(latlng, idx, ring) {
+  ring = ring || D.markers;
+  const isHole = D.rings.indexOf(ring) > 0;
+  const m = L.marker(latlng, { draggable: true, icon: vtxIcon('vtx', isHole, ring !== D.markers), zIndexOffset: 1000 });
+  m._ring = ring;
+  const own = () => { if (m._ring !== D.markers) setCur(D.rings.indexOf(m._ring)); };   // paliestas kito žiedo taškas – tas žiedas tampa aktyvus
+  m.on('dragstart', () => { own(); snapshot(); select(null); clearMids(); });
   m.on('drag', () => drawShape());
   m.on('dragend', () => refreshShape());
-  m.on('click', (e) => { L.DomEvent.stop(e); select(D.sel === m ? null : m); refreshShape(); });
+  m.on('click', (e) => { L.DomEvent.stop(e); own(); select(D.sel === m ? null : m); refreshShape(); });
   m.addTo(fieldsLayer);
-  if (idx === undefined || idx >= D.markers.length) D.markers.push(m); else D.markers.splice(idx, 0, m);
+  if (idx === undefined || idx >= ring.length) ring.push(m); else ring.splice(idx, 0, m);
   return m;
 }
 // į kurią vietą sąraše įterpti naują tašką: artimiausia kraštinė (taip pat ir uždaromoji paskutinis → pirmas)
@@ -511,23 +588,31 @@ function insertIndex(latlng) {
   }
   return best;
 }
-// kontūro piešimas (be pusiaukelės taškų – naudojama ir tempiant); extra = { at, p } – tempiamas pusiaukelės taškas
+// kontūro piešimas (be pusiaukelės taškų – naudojama ir tempiant); extra = { at, p } – tempiamas pusiaukelės taškas (aktyviame žiede)
 function drawShape(extra) {
-  const ll = drawLatLngs().map(p => [p.lat, p.lng]);
-  if (extra) ll.splice(extra.at, 0, [extra.p.lat, extra.p.lng]);
+  const all = D.rings.map((ring, r) => {
+    const ll = ringLL(ring).map(p => [p.lat, p.lng]);
+    if (extra && r === D.cur) ll.splice(extra.at, 0, [extra.p.lat, extra.p.lng]);
+    return ll;
+  });
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
-  if (ll.length >= 3) D.shape = L.polygon(ll, { color: '#e65100', weight: 2, fillColor: '#ffb74d', fillOpacity: 0.3, interactive: false });
-  else if (ll.length === 2) D.shape = L.polyline(ll, { color: '#e65100', weight: 2, interactive: false });
+  D.extras.forEach(x => fieldsLayer.removeLayer(x)); D.extras = [];
+  const outer = all[0], holes = all.slice(1).filter(h => h.length >= 3);
+  if (outer.length >= 3) D.shape = L.polygon([outer, ...holes], { color: '#e65100', weight: 2, fillColor: '#ffb74d', fillOpacity: 0.3, interactive: false });
+  else if (outer.length === 2) D.shape = L.polyline(outer, { color: '#e65100', weight: 2, interactive: false });
   if (D.shape) D.shape.addTo(fieldsLayer);
+  all.slice(1).forEach(h => {                  // ploteliai – violetinės punktyrinės ribos (nebaigti – linija)
+    if (h.length >= 2) D.extras.push(L.polyline(h.length >= 3 ? h.concat([h[0]]) : h, { color: '#6a1b9a', weight: 2, dashArray: '5 4', interactive: false }).addTo(fieldsLayer));
+  });
 }
 function refreshMids() {
   clearMids();
   const n = D.markers.length;
   if (!D.active || n < 2 || map.getZoom() < MID_MIN_ZOOM) return;
-  const edges = n >= 3 ? n : 1;
+  const edges = n >= 3 ? n : 1, isHole = D.cur > 0;
   for (let i = 0; i < edges; i++) {
     const a = D.markers[i].getLatLng(), b = D.markers[(i + 1) % n].getLatLng(), at = i + 1;
-    const mm = L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], { draggable: true, icon: vtxIcon('mid'), zIndexOffset: 500 });
+    const mm = L.marker([(a.lat + b.lat) / 2, (a.lng + b.lng) / 2], { draggable: true, icon: vtxIcon('mid', isHole), zIndexOffset: 500 });
     mm.on('dragstart', () => { snapshot(); select(null); D.mids.filter(x => x !== mm).forEach(x => fieldsLayer.removeLayer(x)); });
     mm.on('drag', () => drawShape({ at, p: mm.getLatLng() }));
     mm.on('dragend', () => { const p = mm.getLatLng(); addVertex(p, at); setTimeout(refreshShape, 0); });
@@ -538,29 +623,47 @@ function refreshMids() {
 function refreshShape() {
   drawShape();
   refreshMids();
-  const ll = drawLatLngs();
+  const ll = drawLatLngs(), outerN = D.rings[0].length, isHole = D.cur > 0;
   const hint = $('drawHint'); hint.classList.remove('err');
   const midTip = ll.length >= 2 ? (map.getZoom() >= MID_MIN_ZOOM ? ' · ◦ tempkite – atsiras naujas taškas' : ' · priartinkite, kad matytumėte ◦ taškus') : '';
-  if (D.sel) { hint.textContent = 'Taškas pažymėtas: tempkite jį arba spauskite „🗑 Pašalinti tašką“.'; $('bDone').disabled = ll.length < 3; }
-  else if (ll.length < 3) { hint.textContent = ll.length ? `Pridėkite dar bent ${3 - ll.length} tašk.${midTip}` : 'Spauskite žemėlapyje ties lauko kampais. Taškus galima tempti.'; $('bDone').disabled = true; }
-  if (ll.length >= 3) {
+  const what = isHole ? `Plotelis ${D.cur}: ` : '';
+  let ok = false;
+  if (D.sel) hint.textContent = what + 'Taškas pažymėtas: tempkite jį arba spauskite „🗑 Pašalinti tašką“.';
+  else if (ll.length < 3) hint.textContent = what + (ll.length ? `Pridėkite dar bent ${3 - ll.length} tašk.${midTip}`
+    : (isHole ? 'Spauskite lauko viduje ties neįskaičiuojamo ploto kampais.' : 'Spauskite žemėlapyje ties lauko kampais. Taškus galima tempti.'));
+  const unfinished = D.rings.findIndex((ring, r) => r > 0 && ring.length > 0 && ring.length < 3);
+  if (outerN >= 3 && unfinished < 0) {
     const g = analyzePolygon(toGeoJson());
     if (g.ok) {
-      if (!D.sel) hint.textContent = `Plotas ≈ ${fmtHa(g.area_ha)} · taškų: ${g.vertices}${midTip}`;
-      $('bDone').disabled = false;
-      if (D.shape) D.shape.bindTooltip(el('span', '', '≈ ' + fmtHa(g.area_ha)), { permanent: true, direction: 'center', className: 'field-label' });   // plotas ant paties kontūro
+      ok = true;
+      const holesTxt = g.holes ? ` · išskirta ${fmtHa(g.holes_ha)} (${g.holes} plotel.) · naudinga ≈ ${fmtHa(g.net_ha)}` : '';
+      if (!D.sel && ll.length >= 3) hint.textContent = `${what}Plotas ≈ ${fmtHa(g.area_ha)}${holesTxt}${isHole ? '' : ' · taškų: ' + g.vertices}${midTip}`;
+      if (D.shape) D.shape.bindTooltip(el('span', '', '≈ ' + fmtHa(g.area_ha) + (g.holes ? ` (− ${fmtHa(g.holes_ha)})` : '')), { permanent: true, direction: 'center', className: 'field-label' });   // plotas ant paties kontūro
     }
-    else { hint.textContent = g.message; hint.classList.add('err'); $('bDone').disabled = true; }
-  }
-  $('bUndo').disabled = !D.hist.length; $('bClear').disabled = !ll.length;
+    else { hint.textContent = g.message; hint.classList.add('err'); }
+  } else if (unfinished > 0 && unfinished !== D.cur && !D.sel) { hint.textContent = `Plotelis ${unfinished} nebaigtas – jam reikia bent 3 taškų.`; hint.classList.add('err'); }
+  $('bDone').disabled = !ok;
+  $('bUndo').disabled = !D.hist.length; $('bClear').disabled = !D.rings.some(r => r.length);
+  // „➖ Išskirti plotą“ – kai lauko kontūras baigtas; braižant plotelį mygtukas grąžina prie lauko kontūro
+  $('bHole').textContent = isHole ? '✔ Baigti plotelį' : '➖ Išskirti plotą';
+  $('bHole').disabled = !isHole && (outerN < 3 || D.rings.length - 1 >= LIMITS.maxHoles);
+  $('bHoleDel').style.display = isHole ? '' : 'none';
 }
 function startDraw(f, edit) {
   if (D.active) cancelDraw();
   if (H.active) endHome();
   map.closePopup();
-  D.active = true; D.field = f; D.hist = []; map.getContainer().classList.add('picking');
+  D.active = true; D.field = f; D.hist = []; D.rings = [[]]; D.cur = 0; D.markers = D.rings[0]; map.getContainer().classList.add('picking');
   const g = polyOf(f);
-  if (edit && g) { const ring = g.coordinates[0].slice(0, -1); ring.forEach(p => addVertex([p[1], p[0]])); }
+  if (edit && g) {
+    g.coordinates.forEach((c, r) => {
+      if (!Array.isArray(c) || c.length < 4) return;
+      if (r > 0) D.rings.push([]);
+      const ring = D.rings[D.rings.length - 1];
+      c.slice(0, -1).forEach(p => addVertex([p[1], p[0]], undefined, ring));
+    });
+    setCur(0);
+  }
   else if (hasXY(f)) map.setView([Number(f.lat), Number(f.lon)], Math.max(map.getZoom(), 16));
   else if (HOME && map.getZoom() < HOME_ZOOM) map.setView(HOME, 15);      // lauko vietos nėra: pradedame ties ūkio vieta
   $('drawTitle').textContent = (edit ? 'Kontūro keitimas: ' : 'Kontūro braižymas: ') + (f.name || '');
@@ -570,6 +673,7 @@ function startDraw(f, edit) {
 function endDraw() {
   clearMids(); clearMarkers(); D.hist = [];
   if (D.shape) { fieldsLayer.removeLayer(D.shape); D.shape = null; }
+  D.extras.forEach(x => fieldsLayer.removeLayer(x)); D.extras = [];
   D.active = false; D.field = null; if (!H.active) map.getContainer().classList.remove('picking'); $('draw').style.display = 'none'; map.invalidateSize(); updateKzsBtn();
 }
 function cancelDraw() { endDraw(); }
@@ -584,16 +688,31 @@ map.on('click', (e) => {
 map.on('zoomend', () => { if (D.active) refreshShape(); });
 $('bUndo').addEventListener('click', () => {
   const prev = D.hist.pop(); if (!prev) return;
-  clearMarkers(); prev.forEach(p => addVertex(p)); refreshShape();
+  clearMarkers();
+  D.rings = prev.rings.map(() => []);
+  prev.rings.forEach((pts, r) => { pts.forEach(p => addVertex(p, undefined, D.rings[r])); });
+  setCur(Math.min(prev.cur, D.rings.length - 1)); refreshShape();
 });
 $('bDel').addEventListener('click', () => {
   if (!D.sel) return;
   snapshot();
-  const m = D.sel, i = D.markers.indexOf(m);
-  select(null); fieldsLayer.removeLayer(m); if (i >= 0) D.markers.splice(i, 1);
+  const m = D.sel, ring = m._ring, i = ring.indexOf(m);
+  select(null); fieldsLayer.removeLayer(m); if (i >= 0) ring.splice(i, 1);
   refreshShape();
 });
-$('bClear').addEventListener('click', () => { if (!D.markers.length) return; snapshot(); clearMarkers(); refreshShape(); });
+$('bHole').addEventListener('click', () => {
+  select(null);
+  if (D.cur > 0) { pruneHoles(); setCur(0); refreshShape(); return; }      // ✔ Baigti plotelį
+  snapshot();
+  D.rings.push([]); setCur(D.rings.length - 1); refreshShape();
+});
+$('bHoleDel').addEventListener('click', () => {
+  if (D.cur <= 0) return;
+  snapshot(); select(null);
+  D.rings[D.cur].forEach(m => fieldsLayer.removeLayer(m));
+  D.rings.splice(D.cur, 1); setCur(0); refreshShape();
+});
+$('bClear').addEventListener('click', () => { if (!D.rings.some(r => r.length)) return; snapshot(); clearMarkers(); refreshShape(); });
 $('bCancel').addEventListener('click', cancelDraw);
 $('bDone').addEventListener('click', () => saveContour());
 
@@ -608,6 +727,7 @@ function describe(r) {
 }
 async function saveContour() {
   const f = D.field; if (!f) return;
+  pruneHoles();
   const g = analyzePolygon(toGeoJson());
   if (!g.ok) return;
   $('bDone').disabled = true;
